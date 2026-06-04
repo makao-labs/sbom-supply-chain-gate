@@ -1,0 +1,38 @@
+# Terraform
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.backup
+*.tfplan
+tfplan.*
+crash.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Sensitive variable files — never commit secrets
+*.tfvars.json
+# dev.tfvars is committed (no secrets); add env-specific secret files here if needed
+secrets.tfvars
+*.secret.tfvars
+
+# cosign / signing keys
+cosign.key
+cosign.pub
+*.pem
+*.key
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editor
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Test artifacts
+scan-result.json
+sbom.json

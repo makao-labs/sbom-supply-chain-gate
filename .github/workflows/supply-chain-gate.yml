@@ -1,0 +1,381 @@
+# supply-chain-gate.yml — Golden CI Template (reusable workflow)
+#
+# Consumers reference this workflow as:
+#   uses: <org>/platform-repo/.github/workflows/supply-chain-gate.yml@v1
+#
+# Versioning (Req 9.7):
+#   Immutable version tags (v1.0.0, v1.0.1, ...) are created on the platform
+#   repo for every release. A moving major alias (v1) is updated to point at
+#   the latest v1.x.y so consumers pinned to @v1 get patch updates automatically
+#   while those pinned to @v1.0.0 remain on that exact version unchanged.
+#
+# Template version: v1.0.0
+#
+# Job order (Req 9.2, 9.5, 9.6):
+#   validate-inputs → build → sbom → scan → sign-and-attest → publish → monitor
+#   Each job uses needs: so any failure halts the chain and skips all downstream steps.
+#   The monitor job uses continue-on-error: true — a Dependency-Track outage must
+#   never block image delivery.
+#
+# Requirements satisfied: 9.1, 9.2, 9.3, 9.4, 9.5, 9.6, 9.7
+
+name: Supply Chain Gate
+
+on:
+  workflow_call:
+    # ── Required inputs (Req 9.3) ─────────────────────────────────────────────
+    inputs:
+      image_name:
+        description: "Service image name (e.g. my-service). Used to identify the image in reports."
+        required: true
+        type: string
+      ecr_repository:
+        description: "Full ECR repository URI (e.g. 123456789012.dkr.ecr.us-east-1.amazonaws.com/my-service)"
+        required: true
+        type: string
+      aws_role_arn:
+        description: "IAM role ARN for GitHub OIDC federated access (no static credentials — Req 4.3)"
+        required: true
+        type: string
+      kms_key_arn:
+        description: "AWS KMS key ARN used by cosign for image signing (awskms:/// reference)"
+        required: true
+        type: string
+
+      # ── Optional inputs with safe defaults ────────────────────────────────
+      aws_region:
+        description: "AWS region for ECR and KMS"
+        required: false
+        type: string
+        default: "us-east-1"
+      fail_on_severity:
+        description: "Vulnerability severity threshold: critical | high | medium | low (Req 2.3)"
+        required: false
+        type: string
+        default: "critical"
+      exceptions_file:
+        description: "Repo-relative path to exceptions.yaml (leave empty to skip exception loading)"
+        required: false
+        type: string
+        default: ""
+      dtrack_url:
+        description: "Dependency-Track API URL. Leave empty to skip SBOM upload."
+        required: false
+        type: string
+        default: ""
+      dtrack_team:
+        description: "Team name for Dependency-Track project mapping (<team>/<service>)"
+        required: false
+        type: string
+        default: ""
+      dtrack_service:
+        description: "Service name for Dependency-Track project mapping (<team>/<service>)"
+        required: false
+        type: string
+        default: ""
+
+    secrets:
+      DTRACK_API_KEY:
+        description: "Dependency-Track API key (required when dtrack_url is set)"
+        required: false
+
+    outputs:
+      image_uri:
+        description: "Published image URI including digest (repo@sha256:...)"
+        value: ${{ jobs.publish.outputs.image_uri }}
+
+jobs:
+  # ── Job 1: validate-inputs ────────────────────────────────────────────────
+  # Rejects missing or empty required inputs before any supply chain step (Req 9.3).
+  # Names each missing input in the error status so the caller can fix it without
+  # reading logs.
+  validate-inputs:
+    name: Validate Inputs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check required inputs
+        run: |
+          missing=""
+          if [[ -z "${{ inputs.image_name }}" ]]; then
+            missing="${missing} image_name"
+          fi
+          if [[ -z "${{ inputs.ecr_repository }}" ]]; then
+            missing="${missing} ecr_repository"
+          fi
+          if [[ -n "$missing" ]]; then
+            echo "::error::Supply Chain Gate: missing required inputs:${missing}"
+            echo "::error::Provide these inputs in your workflow_call to use the Golden CI Template."
+            exit 1
+          fi
+          echo "Inputs validated: image_name='${{ inputs.image_name }}', ecr_repository='${{ inputs.ecr_repository }}'"
+
+  # ── Job 2: build ──────────────────────────────────────────────────────────
+  # Builds the Docker image and pushes it to ECR.
+  # Outputs: image_tag (git SHA) and image_digest (sha256:...) for downstream jobs.
+  build:
+    name: Build and Push Image
+    needs: [validate-inputs]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write   # Required for GitHub OIDC token (no static credentials — Req 4.3)
+      contents: read
+    outputs:
+      image_tag:    ${{ steps.meta.outputs.tag }}
+      image_digest: ${{ steps.push.outputs.digest }}
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.aws_role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+
+      - name: Authenticate to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set image tag (git SHA for immutability)
+        id: meta
+        run: echo "tag=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+
+      - name: Build image
+        run: |
+          docker build \
+            -t "${{ inputs.ecr_repository }}:${{ steps.meta.outputs.tag }}" \
+            .
+
+      - name: Push image to ECR and capture digest
+        id: push
+        run: |
+          docker push "${{ inputs.ecr_repository }}:${{ steps.meta.outputs.tag }}"
+          # Obtain the content digest from the local daemon (available after push)
+          digest=$(docker inspect \
+            --format='{{index .RepoDigests 0}}' \
+            "${{ inputs.ecr_repository }}:${{ steps.meta.outputs.tag }}" \
+            | cut -d'@' -f2)
+          if [[ -z "$digest" ]]; then
+            echo "::error::Could not determine image digest after push"
+            exit 1
+          fi
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+          echo "Image pushed: ${{ inputs.ecr_repository }}:${{ steps.meta.outputs.tag }} (${digest})"
+
+  # ── Job 3: sbom ───────────────────────────────────────────────────────────
+  # Generates a CycloneDX SBOM from the pushed image digest (Req 1.1–1.5).
+  # Fails the pipeline if SBOM generation errors or exceeds 300 seconds (Req 1.3, 1.4).
+  sbom:
+    name: Generate SBOM
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      image_tag:    ${{ needs.build.outputs.image_tag }}
+      image_digest: ${{ needs.build.outputs.image_digest }}
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.aws_role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+
+      - name: Authenticate to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Install Syft
+        uses: anchore/sbom-action/download-syft@v0
+
+      - name: Generate CycloneDX SBOM
+        run: |
+          IMAGE_REF="${{ inputs.ecr_repository }}@${{ needs.build.outputs.image_digest }}"
+          bash scripts/generate-sbom.sh "${IMAGE_REF}" --output sbom.json
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-${{ github.run_id }}
+          path: sbom.json
+          retention-days: 30
+
+  # ── Job 4: scan ───────────────────────────────────────────────────────────
+  # Scans the SBOM for vulnerabilities and gates on configured severity (Req 2.1–2.6).
+  # Fails the pipeline — and blocks signing and publishing — on Critical/High findings
+  # (or the configured threshold). Scanner error or timeout fails closed (Req 2.6, 9.6).
+  scan:
+    name: Scan Vulnerabilities
+    needs: [sbom]
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag:    ${{ needs.sbom.outputs.image_tag }}
+      image_digest: ${{ needs.sbom.outputs.image_digest }}
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Download SBOM artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: sbom-${{ github.run_id }}
+
+      - name: Install Grype
+        uses: anchore/scan-action/download-grype@v5
+
+      - name: Scan SBOM and gate on severity
+        run: |
+          EXCEPTIONS_ARGS=""
+          if [[ -n "${{ inputs.exceptions_file }}" && -f "${{ inputs.exceptions_file }}" ]]; then
+            EXCEPTIONS_ARGS="--exceptions ${{ inputs.exceptions_file }}"
+          fi
+          bash scripts/scan-and-gate.sh sbom.json \
+            --fail-on "${{ inputs.fail_on_severity }}" \
+            --image-ref "${{ inputs.ecr_repository }}@${{ needs.sbom.outputs.image_digest }}" \
+            ${EXCEPTIONS_ARGS} \
+            --result-file scan-result.json
+
+      - name: Upload scan result artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scan-result-${{ github.run_id }}
+          path: scan-result.json
+          retention-days: 30
+
+  # ── Job 5: sign-and-attest ────────────────────────────────────────────────
+  # Signs the image digest and attaches the CycloneDX SBOM as a signed attestation
+  # using AWS KMS (Req 3.1–3.6). Retries KMS operations up to 3 times; fails the
+  # pipeline with no partial artifacts published on exhaustion (Req 3.4, 3.5).
+  sign-and-attest:
+    name: Sign and Attest
+    needs: [scan]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      image_tag:    ${{ needs.scan.outputs.image_tag }}
+      image_digest: ${{ needs.scan.outputs.image_digest }}
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Download SBOM artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: sbom-${{ github.run_id }}
+
+      - name: Configure AWS credentials via GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.aws_role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+
+      - name: Authenticate to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign image digest and attest SBOM
+        run: |
+          IMAGE_REF="${{ inputs.ecr_repository }}@${{ needs.scan.outputs.image_digest }}"
+          bash scripts/sign-and-attest.sh "${IMAGE_REF}" sbom.json \
+            --key-arn "${{ inputs.kms_key_arn }}"
+
+  # ── Job 6: publish ────────────────────────────────────────────────────────
+  # Final publish gate: image is now signed, attested, and ready for deployment.
+  # Adds a ref-based tag alongside the immutable SHA tag, and writes a job summary.
+  publish:
+    name: Publish
+    needs: [sign-and-attest]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      image_uri: ${{ steps.summary.outputs.image_uri }}
+
+    steps:
+      - name: Configure AWS credentials via GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.aws_role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+
+      - name: Authenticate to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Tag image with ref-based label
+        run: |
+          # Add a mutable ref tag (e.g. branch name) alongside the immutable SHA tag.
+          # Consumers must always deploy by digest; the ref tag is for human navigation only.
+          REF_TAG="$(echo "${{ github.ref_name }}" | sed 's|[^a-zA-Z0-9._-]|-|g')"
+          docker pull "${{ inputs.ecr_repository }}@${{ needs.sign-and-attest.outputs.image_digest }}"
+          docker tag \
+            "${{ inputs.ecr_repository }}@${{ needs.sign-and-attest.outputs.image_digest }}" \
+            "${{ inputs.ecr_repository }}:${REF_TAG}"
+          docker push "${{ inputs.ecr_repository }}:${REF_TAG}"
+
+      - name: Write publish summary
+        id: summary
+        run: |
+          IMAGE_URI="${{ inputs.ecr_repository }}@${{ needs.sign-and-attest.outputs.image_digest }}"
+          echo "image_uri=${IMAGE_URI}" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Supply Chain Gate: Publish Summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Image | \`${{ inputs.image_name }}\` |"
+            echo "| Repository | \`${{ inputs.ecr_repository }}\` |"
+            echo "| Digest | \`${{ needs.sign-and-attest.outputs.image_digest }}\` |"
+            echo "| SHA tag | \`${{ needs.sign-and-attest.outputs.image_tag }}\` |"
+            echo "| Signed | yes (KMS) |"
+            echo "| Attested | yes (CycloneDX SBOM) |"
+            echo "| Commit | \`${{ github.sha }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ── Job 7: monitor ────────────────────────────────────────────────────────
+  # Uploads the CycloneDX SBOM to Dependency-Track for continuous monitoring.
+  # A Dependency-Track outage must never block image delivery (Req 10.5):
+  #   continue-on-error: true ensures the workflow succeeds even if this job fails.
+  monitor:
+    name: Monitor (SBOM Upload)
+    needs: [publish]
+    runs-on: ubuntu-latest
+    continue-on-error: true   # Req 10.5: DTrack outage must not block publish
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Download SBOM artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: sbom-${{ github.run_id }}
+
+      - name: Upload SBOM to Dependency-Track
+        if: ${{ inputs.dtrack_url != '' }}
+        env:
+          DTRACK_API_KEY: ${{ secrets.DTRACK_API_KEY }}
+        run: |
+          # needs.publish.outputs.image_uri = <ecr_repository>@sha256:<digest>
+          bash scripts/upload-sbom.sh \
+            --sbom sbom.json \
+            --image "${{ needs.publish.outputs.image_uri }}" \
+            --dtrack-url "${{ inputs.dtrack_url }}" \
+            --team "${{ inputs.dtrack_team }}" \
+            --service "${{ inputs.dtrack_service }}" \
+            --api-key "${DTRACK_API_KEY}"
+
+      - name: Skip SBOM upload (dtrack_url not configured)
+        if: ${{ inputs.dtrack_url == '' }}
+        run: echo "Dependency-Track URL not configured — SBOM upload skipped"
